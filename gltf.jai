@@ -164,7 +164,7 @@ load_gltf_lights_recursive :: (
             case .SPOT;
                 position := transform_point(world_transform, .{0, 0, 0});
                 direction := normalize(transform_vector(world_transform, .{0, 0, -1}));
-                _, ok := add_spot_light(pbr, position, direction, punctual_color, light.inner_cone_angle, light.outer_cone_angle, light.range, punctual_intensity);
+                _, ok := add_spot_light(pbr, position, direction, punctual_color, radians_to_turns(light.inner_cone_angle), radians_to_turns(light.outer_cone_angle), light.range, punctual_intensity);
                 log("glTF light '%': type=spot raw_intensity=% normalized_intensity=% color={%, %, %} position={%, %, %} direction={%, %, %} inner=% outer=% range=%",
                     light.name,
                     light.intensity,

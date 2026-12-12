@@ -11,7 +11,7 @@
 #import "tbx/assets";
 #import "tbx/geometry";
 #import "tbx/math";
-#import "tbx/lighting";
+#import "tbx/turns";
 
 #load "core.jai";
 #load "debug_gizmos.jai";

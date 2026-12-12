@@ -24,7 +24,7 @@ make_point_light_gizmo :: (light: Light) -> Camera_Per_Object_Transform_Color_Re
 make_spot_light_gizmo :: (spot_light: Spot_Light) -> Camera_Per_Object_Transform_Color_Renderable {
     renderable: Camera_Per_Object_Transform_Color_Renderable;
 
-    outer_cos := max(spot_light.outer_cos, 0.001);
+    outer_cos := max(cos_turns(spot_light.outer_angle_turns), 0.001);
     outer_sin := sqrt(max(0.0, 1.0 - outer_cos * outer_cos));
     radius := LIGHT_SPOT_GIZMO_LENGTH * outer_sin / outer_cos;
     base_center := spot_light.position + normalize(spot_light.direction) * LIGHT_SPOT_GIZMO_LENGTH;

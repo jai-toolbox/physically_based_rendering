@@ -70,7 +70,10 @@ PBR_Packed_Texture_Rendering :: struct {
     world_background_color := Vector3.{0.05, 0.05, 0.08};
     debug_render_normals := false;
 
-    directional_light: Directional_Light;
+    directional_light: Directional_Light = .{
+        direction = .{-0.4, -1.0, -0.35}, color = .{1.0, 0.96, 0.88},
+        intensity = 2.0, enabled = false,
+    };
     shadow_map: Directional_Shadow_Map;
 }
 
@@ -236,8 +239,8 @@ add_spot_light :: (
     position: Vector3,
     direction: Vector3,
     color: Vector3,
-    inner_cone_angle: float,
-    outer_cone_angle: float,
+    inner_angle_turns: float,
+    outer_angle_turns: float,
     range: float,
     intensity: float = 1.0
 ) -> light_index: s32, success: bool {
@@ -251,8 +254,8 @@ add_spot_light :: (
         direction = normalize(direction),
         color = color,
         intensity = intensity,
-        inner_cos = cos(inner_cone_angle),
-        outer_cos = cos(outer_cone_angle),
+        inner_angle_turns = inner_angle_turns,
+        outer_angle_turns = outer_angle_turns,
         range = range,
         enabled = true,
     };
@@ -309,8 +312,8 @@ set_spot_lights_uniform :: (renderer:*Camera_Per_Object_Transform_Pbr_Packed_Tex
         set_uniform(renderer,*renderer.uniform_bindings.spot_lights[index].color,light.color);
         set_uniform(renderer,*renderer.uniform_bindings.spot_lights[index].intensity,light.intensity);
         set_uniform(renderer,*renderer.uniform_bindings.spot_lights[index].range,light.range);
-        set_uniform(renderer,*renderer.uniform_bindings.spot_lights[index].inner_cos,light.inner_cos);
-        set_uniform(renderer,*renderer.uniform_bindings.spot_lights[index].outer_cos,light.outer_cos);
+        set_uniform(renderer,*renderer.uniform_bindings.spot_lights[index].inner_cos,cos_turns(light.inner_angle_turns));
+        set_uniform(renderer,*renderer.uniform_bindings.spot_lights[index].outer_cos,cos_turns(light.outer_angle_turns));
         set_uniform(renderer,*renderer.uniform_bindings.spot_lights[index].enabled,light.enabled);
     }
 }
