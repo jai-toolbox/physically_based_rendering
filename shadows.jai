@@ -41,16 +41,18 @@ make_directional_light_clip_matrix :: (direction: Vector3, center: Vector3, half
 }
 
 init :: (using shadow_map: *Directional_Shadow_Map) {
+    changes:=gl_start_state_recording();
+    defer gl_restore_state_changes(changes);
     /*
     keep this consistent with the primary PBR renderer: shader sources are
     embedded at compile time, so a packaged viewer does not depend on the
     repository's source-shader directory being present at runtime.
     */
     vertex_shader_source := #run read_entire_file(
-        tprint("%../opengl/shaders/out/directional_shadow_depth.vert", #filepath)
+        tprint("%../opengl/shaders/generated/directional_shadow_depth.vert", #filepath)
     );
     fragment_shader_source := #run read_entire_file(
-        tprint("%../opengl/shaders/out/directional_shadow_depth.frag", #filepath)
+        tprint("%../opengl/shaders/generated/directional_shadow_depth.frag", #filepath)
     );
 
     shadow_shader_program, shader_ok := create_shader_program(vertex_shader_source, fragment_shader_source);
@@ -59,24 +61,24 @@ init :: (using shadow_map: *Directional_Shadow_Map) {
         return;
     }
     shader_program_gl_handle = shadow_shader_program;
-    world_to_light_clip_uniform_location = gl_get_uniform_location_in_shader_program(
+    world_to_light_clip_uniform_location.value = gl_get_uniform_location_in_shader_program(
         shader_program_gl_handle,
         "world_to_light_clip",
     );
 
-    framebuffer_gl_handle = gl_create_framebuffer();
+    framebuffer_gl_handle = gl_create_empty_framebuffer();
 
-    depth_texture_gl_handle = gl_create_texture();
-    gl_bind_texture_to_binding_target_of_active_texture_unit(GL_TEXTURE_2D, depth_texture_gl_handle);
+    depth_texture_gl_handle = gl_create_texture(.TEXTURE_2D);
+    gl_bind_texture_to_binding_target_of_active_texture_unit(.TEXTURE_2D, depth_texture_gl_handle);
     gl_define_texture_2d_image_for_active_texture_unit(
         GL_TEXTURE_2D,
         0,
-        GL_DEPTH_COMPONENT,
+        .DEPTH_COMPONENT,
         SHADOW_MAP_SIZE,
         SHADOW_MAP_SIZE,
         0,
-        GL_DEPTH_COMPONENT,
-        GL_FLOAT,
+        .DEPTH_COMPONENT,
+        .FLOAT,
         null,
     );
     gl_set_integer_parameter_for_texture_bound_to_binding_target_of_active_texture_unit(
@@ -95,31 +97,26 @@ init :: (using shadow_map: *Directional_Shadow_Map) {
         border_color.data,
     );
 
-    previous_framebuffer_state := gl_capture_framebuffer_state();
-    gl_bind_framebuffer_to_binding_target(GL_FRAMEBUFFER, framebuffer_gl_handle);
+    gl_bind_framebuffer_to_binding_target(.FRAMEBUFFER, framebuffer_gl_handle);
     gl_attach_2d_texture_image_to_framebuffer_bound_to_binding_target(
-        GL_FRAMEBUFFER,
-        GL_DEPTH_ATTACHMENT,
-        GL_TEXTURE_2D,
+        .FRAMEBUFFER,
+        .DEPTH_ATTACHMENT,
+        .TEXTURE_2D,
         depth_texture_gl_handle,
         0,
     );
-    gl_set_draw_buffer_for_bound_draw_framebuffer(GL_NONE);
-    gl_set_read_buffer_for_bound_read_framebuffer(GL_NONE);
 
-    initialized = gl_get_status_of_framebuffer_bound_to_binding_target(GL_FRAMEBUFFER)
-        == GL_FRAMEBUFFER_COMPLETE;
+    initialized = gl_is_bound_framebuffer_complete(.FRAMEBUFFER);
     if !initialized {
         log_error("Directional shadow framebuffer is incomplete");
     }
 
-    gl_restore_framebuffer_state(previous_framebuffer_state);
-    gl_bind_texture_to_binding_target_of_active_texture_unit(GL_TEXTURE_2D, 0);
+
 }
 
 deinit :: (using shadow_map: *Directional_Shadow_Map) {
     if shader_program_gl_handle != 0 gl_delete_shader_program(shader_program_gl_handle);
-    if depth_texture_gl_handle != 0 gl_delete_texture(depth_texture_gl_handle);
+    if depth_texture_gl_handle.value != 0 gl_delete_texture(depth_texture_gl_handle);
     if framebuffer_gl_handle != 0 gl_delete_framebuffer(framebuffer_gl_handle);
     shadow_map.* = .{};
 }
@@ -128,61 +125,56 @@ render_directional_shadow_map :: (
     using shadow_map: *Directional_Shadow_Map,
     renderer: *Camera_Per_Object_Transform_Pbr_Packed_Texture_Renderer,
     renderables: [] Camera_Per_Object_Transform_Pbr_Packed_Texture_Renderable,
-    world_to_light_clip_matrix: Matrix4
+    world_to_light_clip_matrix: Matrix4,
+    clear_depth: bool = true,
+    filter: PBR_Renderable_Filter = null,
+    filter_data: *void = null,
 ) {
     if !initialized return;
 
     world_to_light_clip = world_to_light_clip_matrix;
 
-    previous_framebuffer_state := gl_capture_framebuffer_state();
-    defer gl_restore_framebuffer_state(previous_framebuffer_state);
+    changes:=gl_start_state_recording();
+    defer gl_restore_state_changes(changes);
+
 
     gl_set_viewport_rectangle(0, 0, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
-    gl_bind_framebuffer_to_binding_target(GL_FRAMEBUFFER, framebuffer_gl_handle);
-    gl_clear_depth_buffer();
+    gl_bind_framebuffer_to_binding_target(.FRAMEBUFFER, framebuffer_gl_handle);
+    if clear_depth gl_clear_depth_buffer();
 
-    gl_set_active_shader_program(shader_program_gl_handle);
-    gl_set_uniform_matrix_4fv_on_active_shader_program(world_to_light_clip_uniform_location, 1, GL_TRUE, *world_to_light_clip.coef[0][0]);
+    gl_bind_shader_program(shader_program_gl_handle);
+    gl_set_uniform_on_bound_shader_program(world_to_light_clip_uniform_location, world_to_light_clip);
 
-    upload_to_gpu(*renderer.ltw_pool);
+    upload_local_to_world_matrices_to_bound_shader_program(renderer);
 
     shadow_vertex_array := gl_create_vertex_array();
     gl_bind_vertex_array(shadow_vertex_array);
     bind_directional_shadow_attributes(shader_program_gl_handle, renderer);
 
-    geom_indices_to_render: [..] u32;
-    defer array_free(geom_indices_to_render);
-
+    // Retain the already uploaded triangle indices when the caster list is
+    // unchanged. Copying every triangle index here used to cost tens of
+    // milliseconds per frame for a large, otherwise static scene.
+    object_indices: [..] u32;
+    defer array_free(object_indices);
     for renderables {
-        success, geom_indices := table_find(*renderer.buffered_object_index_to_global_indices, it.object_index);
-        if !success {
-            log("shadow pass: couldn't find the global indices of object with id: %", it.object_index);
-            continue;
-        }
-        for geom_indices array_add(*geom_indices_to_render, it);
+        if filter != null && !filter(it.object_index, filter_data) continue;
+        array_add(*object_indices, it.object_index);
     }
-
-    gl_bind_buffer_to_binding_target(GL_ELEMENT_ARRAY_BUFFER, renderer.index_buffer_gl_handle);
-    gl_update_subdata_in_buffer_bound_to_binding_target(
-        GL_ELEMENT_ARRAY_BUFFER,
-        0,
-        geom_indices_to_render.count * size_of(u32),
-        geom_indices_to_render.data,
-    );
+    index_count := prepare_index_buffer_for_objects(*renderer.psr, object_indices);
     gl_draw_indexed_vertices_from_bound_vertex_array(
-        GL_TRIANGLES,
-        xx geom_indices_to_render.count,
+        .TRIANGLES,
+        index_count,
         GL_UNSIGNED_INT,
         cast(*void) 0,
     );
 
-    gl_bind_vertex_array(0);
+    gl_unbind_vertex_array();
     gl_delete_vertex_array(shadow_vertex_array);
-    gl_clear_active_shader_program();
+    gl_unbind_shader_program();
 }
 
 bind_directional_shadow_attributes :: (
-    shader: GLuint,
+    shader: GL_Shader_Program_Handle,
     renderer: *Camera_Per_Object_Transform_Pbr_Packed_Texture_Renderer
 ) {
     local_to_world_location := gl_get_vertex_attribute_location_in_shader_program(
@@ -217,30 +209,14 @@ bind_directional_shadow_attributes :: (
 }
 
 set_directional_light_uniforms :: (
-    shader: GLuint,
-    light: Directional_Light,
-    shadow_map: *Directional_Shadow_Map
+    renderer:*Camera_Per_Object_Transform_Pbr_Packed_Texture_Renderer,
+    light:Directional_Light, shadow_map:*Directional_Shadow_Map
 ) {
-    direction := normalize(light.direction);
-
-    loc := gl_get_uniform_location_in_shader_program(shader, "directional_light.direction");
-    gl_set_uniform_3f_on_active_shader_program(loc, direction.x, direction.y, direction.z);
-
-    loc = gl_get_uniform_location_in_shader_program(shader, "directional_light.color");
-    gl_set_uniform_3f_on_active_shader_program(loc, light.color.x, light.color.y, light.color.z);
-
-    loc = gl_get_uniform_location_in_shader_program(shader, "directional_light.intensity");
-    gl_set_uniform_1f_on_active_shader_program(loc, light.intensity);
-
-    loc = gl_get_uniform_location_in_shader_program(shader, "directional_light.enabled");
-    gl_set_uniform_1i_on_active_shader_program(loc, xx light.enabled);
-
-    loc = gl_get_uniform_location_in_shader_program(shader, "directional_shadow_map");
-    gl_set_uniform_1i_on_active_shader_program(loc, 3);
-
-    loc = gl_get_uniform_location_in_shader_program(shader, "use_directional_shadow_map");
-    gl_set_uniform_1i_on_active_shader_program(loc, xx (light.enabled && light.casts_shadows && shadow_map.initialized));
-
-    loc = gl_get_uniform_location_in_shader_program(shader, "world_to_light_clip");
-    gl_set_uniform_matrix_4fv_on_active_shader_program(loc, 1, GL_TRUE, *shadow_map.world_to_light_clip.coef[0][0]);
+    set_uniform(renderer,*renderer.uniform_bindings.directional_light.direction,normalize(light.direction));
+    set_uniform(renderer,*renderer.uniform_bindings.directional_light.color,light.color);
+    set_uniform(renderer,*renderer.uniform_bindings.directional_light.intensity,light.intensity);
+    set_uniform(renderer,*renderer.uniform_bindings.directional_light.enabled,light.enabled);
+    set_uniform(renderer,*renderer.uniform_bindings.directional_shadow_map,3);
+    set_uniform(renderer,*renderer.uniform_bindings.use_directional_shadow_map,light.enabled && light.casts_shadows && shadow_map.initialized);
+    set_uniform(renderer,*renderer.uniform_bindings.world_to_light_clip,shadow_map.world_to_light_clip);
 }

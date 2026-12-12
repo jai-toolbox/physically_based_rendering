@@ -20,16 +20,33 @@ When we add baked lighting, avoid making the shader decide the whole matrix. The
 */
 
 Directional_Shadow_Map :: struct {
-    framebuffer_gl_handle: GLuint;
-    depth_texture_gl_handle: GLuint;
-    shader_program_gl_handle: GLuint;
-    world_to_light_clip_uniform_location: GLint = -1;
+    framebuffer_gl_handle: GL_Framebuffer_Handle;
+    depth_texture_gl_handle: GL_Texture_Handle(.TEXTURE_2D);
+    shader_program_gl_handle: GL_Shader_Program_Handle;
+    world_to_light_clip_uniform_location: GL_Uniform_Location(Matrix4);
     world_to_light_clip: Matrix4 = Matrix4_Identity;
     initialized := false;
 }
 
+/*
+Global diffuse image-based light. The cubemap is borrowed from the application
+that owns the sky resources. When it is unavailable, fallback_radiance keeps
+the light useful in projects that do not render a skybox.
+*/
+Skylight :: struct {
+    diffuse_irradiance_cubemap: Cubemap;
+    has_diffuse_irradiance_cubemap := false;
+    fallback_radiance := Vector3.{0.03, 0.03, 0.03};
+    color := Vector3.{1.0, 1.0, 1.0};
+    intensity: float32 = 1.0;
+    enabled := false;
+}
+
 // the main thing
 PBR_Packed_Texture_Rendering :: struct {
+    material_buffer_gl_handle: GL_Buffer_Handle;
+    material_texture_gl_handle: GL_Texture_Handle(.TEXTURE_BUFFER);
+    material_table: [..] Vector4;
     renderer: Camera_Per_Object_Transform_Pbr_Packed_Texture_Renderer;
     opaque_renderables: [..] Camera_Per_Object_Transform_Pbr_Packed_Texture_Renderable;
     transparent_renderables: [..] Transparent_PBR_Renderable;
@@ -46,12 +63,24 @@ PBR_Packed_Texture_Rendering :: struct {
 
     reflection_cubemap: Cubemap;
     has_reflection_cubemap := false;
+    reflection_mip_count: s32 = 1;
+    reflection_brdf_lut_gl_handle: GL_Texture_Handle(.TEXTURE_2D);
+    skylight: Skylight;
     ambient_strength: float32 = 0.03;
     world_background_color := Vector3.{0.05, 0.05, 0.08};
     debug_render_normals := false;
 
     directional_light: Directional_Light;
     shadow_map: Directional_Shadow_Map;
+}
+
+// Borrows resources owned by the caller. Release them after all renderers
+// using the environment have stopped rendering.
+set_environment_reflections :: (pbr: *PBR_Packed_Texture_Rendering, environment: Environment_Reflections) {
+    pbr.reflection_cubemap = environment.cubemap;
+    pbr.has_reflection_cubemap = environment.cubemap.texture_gl_handle.value != 0;
+    pbr.reflection_mip_count = environment.mip_count;
+    pbr.reflection_brdf_lut_gl_handle = environment.brdf_lut_gl_handle;
 }
 
 PBR_ALPHA_MODE_OPAQUE :: 0.0;
@@ -69,6 +98,11 @@ renderer indices, OpenGL handles, or backend state, so glTF jobs can construct
 it away from the graphics thread.
 */
 PBR_Packed_Texture_Primitive :: struct {
+    shading: Surface_Shading;
+    source_object_index: s32 = -1;
+    source_material_index: s32 = -1;
+    source_node_index: s32 = -1;
+    source_mesh_primitive_index: s32 = -1;
     indices: [..] u32;
     positions: [..] Vector3;
     normals: [..] Vector3;
@@ -79,7 +113,8 @@ PBR_Packed_Texture_Primitive :: struct {
     material_parameters: [..] Vector4;
     glass_parameters: [..] Vector4;
     volume_parameters: [..] Vector4;
-    alpha_parameters: [..] Vector2;
+    alpha_parameters: [..] Vector4; // xy alpha, zw specular UV
+    specular_parameters: [..] Vector4; // strength, channel, page, bounds
     base_color_texture_bindings: [..] [2] s32;
     normal_texture_bindings: [..] [2] s32;
     metallic_roughness_texture_bindings: [..] [2] s32;
@@ -109,6 +144,7 @@ deinit :: (primitive: *PBR_Packed_Texture_Primitive) {
     array_free(primitive.glass_parameters);
     array_free(primitive.volume_parameters);
     array_free(primitive.alpha_parameters);
+    array_free(primitive.specular_parameters);
     array_free(primitive.base_color_texture_bindings);
     array_free(primitive.normal_texture_bindings);
     array_free(primitive.metallic_roughness_texture_bindings);
@@ -123,6 +159,10 @@ deinit :: (model: *PBR_Packed_Texture_Model) {
 }
 
 PBR_Model_Renderable :: struct {
+    source_object_index: s32 = -1;
+    source_material_index: s32 = -1;
+    source_node_index: s32 = -1;
+    source_mesh_primitive_index: s32 = -1;
     is_transparent: bool;
     index: int;
     local_to_model: Matrix4;
@@ -143,13 +183,13 @@ init :: (using ptr: *PBR_Packed_Texture_Rendering, cubemap_for_reflection: Cubem
     ptr.reflection_cubemap = cubemap_for_reflection;
     ptr.has_reflection_cubemap = has_cubemap_for_reflection;
 
-    gl_set_active_shader_program(renderer.shader_program_gl_handle);
-    set_packed_textures_uniform(*renderer, 0);
-    set_packed_texture_bounding_boxes_uniform(*renderer, 1);
-    set_reflection_cubemap_uniform(*renderer, 2);
-    set_use_reflection_cubemap_uniform(*renderer, has_cubemap_for_reflection);
-    set_reflection_strength_uniform(*renderer, 0.75);
-    gl_clear_active_shader_program();
+    gl_bind_shader_program(renderer.shader_program_gl_handle);
+    set_uniform(*renderer, *renderer.uniform_bindings.packed_textures, 0);
+    set_uniform(*renderer, *renderer.uniform_bindings.packed_texture_bounding_boxes, 1);
+    set_uniform(*renderer, *renderer.uniform_bindings.reflection_cubemap, 2);
+    set_uniform(*renderer, *renderer.uniform_bindings.use_reflection_cubemap, has_cubemap_for_reflection);
+    set_uniform(*renderer, *renderer.uniform_bindings.reflection_strength, 0.75);
+    gl_unbind_shader_program();
 }
 
 set_model_transform :: (using ptr: *PBR_Packed_Texture_Rendering, model: *PBR_Model_Instance, model_to_world: Matrix4) {
@@ -232,61 +272,45 @@ set_directional_light :: (using ptr: *PBR_Packed_Texture_Rendering, direction: V
     loaded_any_scene_light = true;
 }
 
+set_skylight :: (
+    using ptr: *PBR_Packed_Texture_Rendering,
+    color: Vector3,
+    intensity: float32,
+    enabled: bool = true,
+) {
+    skylight.color = color;
+    skylight.intensity = intensity;
+    skylight.enabled = enabled;
+    loaded_any_scene_light = true;
+}
+
 ensure_fallback_directional_light :: (using ptr: *PBR_Packed_Texture_Rendering) {
     if loaded_any_scene_light return;
     set_directional_light(ptr, .{-0.4, -1.0, -0.35}, .{1.0, 0.96, 0.88}, 2.0, true);
     log("No glTF punctual lights found; using fallback directional light");
 }
 
-set_lights_uniform :: (shader_program_gl_handle: GLuint, lights: [] Light) {
-    for lights {
-        position_name := tprint("lights[%].position\0", it_index);
-        color_name := tprint("lights[%].color\0", it_index);
-        intensity_name := tprint("lights[%].intensity\0", it_index);
-        range_name := tprint("lights[%].range\0", it_index);
-        enabled_name := tprint("lights[%].enabled\0", it_index);
-
-        pos_loc := gl_get_uniform_location_in_shader_program(shader_program_gl_handle, position_name.data);
-        col_loc := gl_get_uniform_location_in_shader_program(shader_program_gl_handle, color_name.data);
-        intensity_loc := gl_get_uniform_location_in_shader_program(shader_program_gl_handle, intensity_name.data);
-        range_loc := gl_get_uniform_location_in_shader_program(shader_program_gl_handle, range_name.data);
-        enabled_loc := gl_get_uniform_location_in_shader_program(shader_program_gl_handle, enabled_name.data);
-
-        gl_set_uniform_3f_on_active_shader_program(pos_loc, it.position.x, it.position.y, it.position.z);
-        gl_set_uniform_3f_on_active_shader_program(col_loc, it.color.x, it.color.y, it.color.z);
-        gl_set_uniform_1f_on_active_shader_program(intensity_loc, it.intensity);
-        gl_set_uniform_1f_on_active_shader_program(range_loc, it.range);
-        gl_set_uniform_1i_on_active_shader_program(enabled_loc, cast(s32) ifx it.enabled then 1 else 0);
+set_lights_uniform :: (renderer:*Camera_Per_Object_Transform_Pbr_Packed_Texture_Renderer, lights:[]Light) {
+    assert(lights.count<=renderer.uniform_bindings.lights.count);
+    for light,index:lights {
+        set_uniform(renderer,*renderer.uniform_bindings.lights[index].position,light.position);
+        set_uniform(renderer,*renderer.uniform_bindings.lights[index].color,light.color);
+        set_uniform(renderer,*renderer.uniform_bindings.lights[index].intensity,light.intensity);
+        set_uniform(renderer,*renderer.uniform_bindings.lights[index].range,light.range);
+        set_uniform(renderer,*renderer.uniform_bindings.lights[index].enabled,light.enabled);
     }
 }
 
-// we need a better way of reaching arrays.
-set_spot_lights_uniform :: (shader_program_gl_handle: GLuint, spot_lights: [] Spot_Light) {
-    for spot_lights {
-        position_name := tprint("spot_lights[%].position\0", it_index);
-        direction_name := tprint("spot_lights[%].direction\0", it_index);
-        color_name := tprint("spot_lights[%].color\0", it_index);
-        intensity_name := tprint("spot_lights[%].intensity\0", it_index);
-        inner_name := tprint("spot_lights[%].inner_cos\0", it_index);
-        outer_name := tprint("spot_lights[%].outer_cos\0", it_index);
-        range_name := tprint("spot_lights[%].range\0", it_index);
-        enabled_name := tprint("spot_lights[%].enabled\0", it_index);
-
-        loc := gl_get_uniform_location_in_shader_program(shader_program_gl_handle, position_name.data);
-        gl_set_uniform_3f_on_active_shader_program(loc, it.position.x, it.position.y, it.position.z);
-        loc = gl_get_uniform_location_in_shader_program(shader_program_gl_handle, direction_name.data);
-        gl_set_uniform_3f_on_active_shader_program(loc, it.direction.x, it.direction.y, it.direction.z);
-        loc = gl_get_uniform_location_in_shader_program(shader_program_gl_handle, color_name.data);
-        gl_set_uniform_3f_on_active_shader_program(loc, it.color.x, it.color.y, it.color.z);
-        loc = gl_get_uniform_location_in_shader_program(shader_program_gl_handle, intensity_name.data);
-        gl_set_uniform_1f_on_active_shader_program(loc, it.intensity);
-        loc = gl_get_uniform_location_in_shader_program(shader_program_gl_handle, inner_name.data);
-        gl_set_uniform_1f_on_active_shader_program(loc, it.inner_cos);
-        loc = gl_get_uniform_location_in_shader_program(shader_program_gl_handle, outer_name.data);
-        gl_set_uniform_1f_on_active_shader_program(loc, it.outer_cos);
-        loc = gl_get_uniform_location_in_shader_program(shader_program_gl_handle, range_name.data);
-        gl_set_uniform_1f_on_active_shader_program(loc, it.range);
-        loc = gl_get_uniform_location_in_shader_program(shader_program_gl_handle, enabled_name.data);
-        gl_set_uniform_1i_on_active_shader_program(loc, cast(s32) ifx it.enabled then 1 else 0);
+set_spot_lights_uniform :: (renderer:*Camera_Per_Object_Transform_Pbr_Packed_Texture_Renderer, spot_lights:[]Spot_Light) {
+    assert(spot_lights.count<=renderer.uniform_bindings.spot_lights.count);
+    for light,index:spot_lights {
+        set_uniform(renderer,*renderer.uniform_bindings.spot_lights[index].position,light.position);
+        set_uniform(renderer,*renderer.uniform_bindings.spot_lights[index].direction,light.direction);
+        set_uniform(renderer,*renderer.uniform_bindings.spot_lights[index].color,light.color);
+        set_uniform(renderer,*renderer.uniform_bindings.spot_lights[index].intensity,light.intensity);
+        set_uniform(renderer,*renderer.uniform_bindings.spot_lights[index].range,light.range);
+        set_uniform(renderer,*renderer.uniform_bindings.spot_lights[index].inner_cos,light.inner_cos);
+        set_uniform(renderer,*renderer.uniform_bindings.spot_lights[index].outer_cos,light.outer_cos);
+        set_uniform(renderer,*renderer.uniform_bindings.spot_lights[index].enabled,light.enabled);
     }
 }

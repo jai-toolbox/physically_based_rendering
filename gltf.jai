@@ -84,6 +84,7 @@ compute_node_local_transform :: (node: *Gltf_Node) -> Matrix4 {
 
 Mesh_Transform :: struct {
     mesh_index: int;
+    node_index: int = -1;
     world_transform: Matrix4;
 }
 
@@ -102,6 +103,7 @@ collect_mesh_transforms_recursive :: (
     if node.mesh_index >= 0 {
         array_add(result, Mesh_Transform.{
             mesh_index = node.mesh_index,
+            node_index = node_index,
             world_transform = world_transform,
         });
     }
@@ -223,6 +225,12 @@ load_gltf_pbr_packed_texture_model :: (
     lookup_table := build_packed_texture_lookup_table(metadata);
     defer deinit(*lookup_table);
 
+    pose := build_gltf_default_pose(gltf);
+    defer deinit(*pose);
+    if !pose.valid {
+        log_error("Could not evaluate the glTF node hierarchy");
+        return result;
+    }
     mesh_transforms := collect_mesh_transforms(gltf);
     defer array_free(mesh_transforms);
 
@@ -252,6 +260,17 @@ load_gltf_pbr_packed_texture_model :: (
         if mesh_idx < 0 || mesh_idx >= gltf.all_meshes.count continue;
 
         mesh := *gltf.all_meshes[mesh_idx];
+        skin_matrices: [..] Matrix4;
+        defer array_free(skin_matrices);
+        has_skin := gltf.all_nodes[mt.node_index].skin_index >= 0;
+        if has_skin {
+            skin_ok: bool;
+            skin_matrices, skin_ok = gltf_skin_matrices(gltf, *pose, mt.node_index);
+            if !skin_ok {
+                log_error("Could not evaluate glTF skin for node '%'", gltf.all_nodes[mt.node_index].name);
+                continue;
+            }
+        }
         pbr_gltf_log("\n--- Mesh[%]: '%', % primitives ---", mesh_idx, mesh.name, mesh.primitives.count);
 
         for * prim, prim_idx: mesh.primitives {
@@ -318,16 +337,25 @@ load_gltf_pbr_packed_texture_model :: (
                 pbr_gltf_log("    Generated default normals");
             }
 
+            if has_skin && !apply_gltf_primitive_skin(gltf, prim, skin_matrices, positions, normals) {
+                log_error("Could not read glTF skin weights for node '%'", gltf.all_nodes[mt.node_index].name);
+                array_free(positions);
+                array_free(normals);
+                continue;
+            }
+
             mat := get_gltf_material(gltf, prim.material_index);
 
             base_color_channel := 0;
             normal_channel := 0;
             metallic_roughness_channel := 0;
             ambient_occlusion_channel := 0;
+            specular_channel := 0;
             base_color_transform: Gltf_Texture_Transform;
             normal_transform: Gltf_Texture_Transform;
             metallic_roughness_transform: Gltf_Texture_Transform;
             ambient_occlusion_transform: Gltf_Texture_Transform;
+            specular_transform: Gltf_Texture_Transform;
             if mat != null {
                 base_color_channel = mat.pbr_metallic_roughness.base_color_texture.texcoord;
                 base_color_transform = mat.pbr_metallic_roughness.base_color_texture.transform;
@@ -337,6 +365,15 @@ load_gltf_pbr_packed_texture_model :: (
                 metallic_roughness_transform = mat.pbr_metallic_roughness.metallic_roughness_texture.transform;
                 ambient_occlusion_channel = mat.occlusion_texture.texcoord;
                 ambient_occlusion_transform = mat.occlusion_texture.transform;
+                specular_channel = mat.specular_texture.texcoord;
+                specular_transform = mat.specular_texture.transform;
+                if mat.uses_specular_glossiness {
+                    texture := mat.specular_glossiness.specular_glossiness_texture;
+                    metallic_roughness_channel = texture.texcoord;
+                    metallic_roughness_transform = texture.transform;
+                    specular_channel = texture.texcoord;
+                    specular_transform = texture.transform;
+                }
             }
 
             base_color_texture_coordinates := read_transformed_texture_coordinates(
@@ -347,6 +384,9 @@ load_gltf_pbr_packed_texture_model :: (
                 gltf, prim, metallic_roughness_channel, metallic_roughness_transform, positions.count);
             ambient_occlusion_texture_coordinates := read_transformed_texture_coordinates(
                 gltf, prim, ambient_occlusion_channel, ambient_occlusion_transform, positions.count);
+
+            specular_texture_coordinates := read_transformed_texture_coordinates(
+                gltf, prim, specular_channel, specular_transform, positions.count);
 
             indices := read_accessor_as_index_array(gltf, prim.indices_accessor);
             pbr_gltf_log("    Read % indices", indices.count);
@@ -378,7 +418,7 @@ load_gltf_pbr_packed_texture_model :: (
             if all_zero_indices pbr_gltf_log("    WARNING: ALL INDICES ARE ZERO!");
 
             tangents: [..] Vector4;
-            if mat != null && mat.normal_texture.texture_index >= 0 {
+            if has_skin || (mat != null && mat.normal_texture.texture_index >= 0) {
                 /*
                 glTF tangents describe the primitive's base UV set, while a
                 normal texture may select another set or apply
@@ -425,7 +465,11 @@ load_gltf_pbr_packed_texture_model :: (
             mr_meta: s32 = -1;
             ao_container: s32 = -1;
             ao_meta: s32 = -1;
-            base_color_factor := Vector4.{1, 1, 1, 1};
+            specular_container: s32 = -1;
+            specular_meta: s32 = -1;
+            specular_parameters := Vector4.{1,3,-1,-1};
+            shading: Surface_Shading;
+            base_color_factor := Vector4.{0.8, 0.8, 0.8, 1};
             material_parameters := Vector4.{1, 1, 1, 1};
             glass_parameters := Vector4.{0, 1.5, 0, 0};
             volume_parameters := Vector4.{1, 1, 1, 1000000.0};
@@ -462,6 +506,13 @@ load_gltf_pbr_packed_texture_model :: (
                 };
                 alpha_mode = mat.alpha_mode;
                 alpha_cutoff = mat.alpha_cutoff;
+                shading.emission = mat.emissive_factor * mat.emissive_strength;
+                if mat.unlit shading.model = .UNLIT;
+
+                specular_path := resolve_gltf_image_path(gltf, mat.specular_texture.texture_index);
+                specular_container, specular_meta = find_pbr_texture(*lookup_table, specular_path, "specular_strength");
+                specular_parameters = .{mat.specular_factor,cast(float32)mat.specular_texture_channel,
+                    cast(float32)specular_container,cast(float32)specular_meta};
 
                 bc_path := resolve_gltf_image_path(gltf, mat.pbr_metallic_roughness.base_color_texture.texture_index);
                 pbr_gltf_log("      base_color path: '%'", bc_path);
@@ -474,6 +525,15 @@ load_gltf_pbr_packed_texture_model :: (
                 mr_path := resolve_gltf_image_path(gltf, mat.pbr_metallic_roughness.metallic_roughness_texture.texture_index);
                 pbr_gltf_log("      metallic_roughness path: '%'", mr_path);
                 mr_container, mr_meta = find_pbr_texture(*lookup_table, mr_path, "metallic_roughness");
+                if mat.uses_specular_glossiness {
+                    shading.model = .SPECULAR_GLOSSINESS;
+                    shading.specular_color = mat.specular_glossiness.specular_factor;
+                    shading.gloss_channel = 3;
+                    material_parameters.y = mat.specular_glossiness.glossiness_factor;
+                    sg_path := resolve_gltf_image_path(gltf, mat.specular_glossiness.specular_glossiness_texture.texture_index);
+                    mr_container, mr_meta = find_pbr_texture(*lookup_table, sg_path, "specular_glossiness");
+                    specular_parameters = .{1, 3, cast(float32) mr_container, cast(float32) mr_meta};
+                }
 
                 ao_path := resolve_gltf_image_path(gltf, mat.occlusion_texture.texture_index);
                 pbr_gltf_log("      ambient_occlusion path: '%'", ao_path);
@@ -492,6 +552,7 @@ load_gltf_pbr_packed_texture_model :: (
             }
 
             model_primitive.indices = indices;
+            model_primitive.shading = shading;
             model_primitive.positions = positions;
             model_primitive.normals = normals;
             model_primitive.tangents = tangents;
@@ -524,6 +585,7 @@ load_gltf_pbr_packed_texture_model :: (
             array_resize(*model_primitive.glass_parameters, vertex_count);
             array_resize(*model_primitive.volume_parameters, vertex_count);
             array_resize(*model_primitive.alpha_parameters, vertex_count);
+            array_resize(*model_primitive.specular_parameters, vertex_count);
 
             alpha_mode_for_shader := PBR_ALPHA_MODE_OPAQUE;
             if alpha_mode == .MASK  alpha_mode_for_shader = PBR_ALPHA_MODE_MASK;
@@ -534,13 +596,17 @@ load_gltf_pbr_packed_texture_model :: (
                 model_primitive.material_parameters[i] = material_parameters;
                 model_primitive.glass_parameters[i] = glass_parameters;
                 model_primitive.volume_parameters[i] = volume_parameters;
-                model_primitive.alpha_parameters[i] = .{alpha_mode_for_shader, alpha_cutoff};
+                specular_uv := specular_texture_coordinates[i];
+                model_primitive.alpha_parameters[i] = .{alpha_mode_for_shader, alpha_cutoff,specular_uv.x,specular_uv.y};
+                model_primitive.specular_parameters[i] = specular_parameters;
 
                 model_primitive.base_color_texture_bindings[i] = .[base_color_container, base_color_meta];
                 model_primitive.normal_texture_bindings[i] = .[normal_container, normal_meta];
                 model_primitive.metallic_roughness_texture_bindings[i] = .[mr_container, mr_meta];
                 model_primitive.ambient_occlusion_texture_bindings[i] = .[ao_container, ao_meta];
             }
+
+            array_free(specular_texture_coordinates);
 
             pbr_gltf_log("    Pre-buffer check:");
             pbr_gltf_log("      model_primitive.positions.count = %", model_primitive.positions.count);
@@ -561,6 +627,9 @@ load_gltf_pbr_packed_texture_model :: (
                 pbr_gltf_log("      ERROR: positions.count != texture_coordinates_1.count");
 
             model_primitive.local_to_model = mt.world_transform;
+            model_primitive.source_material_index = cast(s32) prim.material_index;
+            model_primitive.source_node_index = cast(s32) mt.node_index;
+            model_primitive.source_mesh_primitive_index = cast(s32) prim_idx;
             model_primitive.local_center = compute_center(model_primitive.positions);
             model_primitive.is_transparent = alpha_mode == .BLEND || glass_parameters.x > 0.0;
 
@@ -597,6 +666,7 @@ move_pbr_primitive_into_opengl_renderable :: (
     source: *PBR_Packed_Texture_Primitive,
     destination: *Camera_Per_Object_Transform_Pbr_Packed_Texture_Renderable,
 ) {
+    destination.shading = source.shading;
     destination.indices = source.indices;
     destination.positions = source.positions;
     destination.normals = source.normals;
@@ -608,6 +678,7 @@ move_pbr_primitive_into_opengl_renderable :: (
     destination.glass_parameters = source.glass_parameters;
     destination.volume_parameters = source.volume_parameters;
     destination.alpha_parameters = source.alpha_parameters;
+    destination.specular_parameters = source.specular_parameters;
     destination.base_color_texture_bindings = source.base_color_texture_bindings;
     destination.normal_texture_bindings = source.normal_texture_bindings;
     destination.metallic_roughness_texture_bindings = source.metallic_roughness_texture_bindings;
@@ -624,6 +695,7 @@ move_pbr_primitive_into_opengl_renderable :: (
     pbr_forget_moved_array(*source.glass_parameters);
     pbr_forget_moved_array(*source.volume_parameters);
     pbr_forget_moved_array(*source.alpha_parameters);
+    pbr_forget_moved_array(*source.specular_parameters);
     pbr_forget_moved_array(*source.base_color_texture_bindings);
     pbr_forget_moved_array(*source.normal_texture_bindings);
     pbr_forget_moved_array(*source.metallic_roughness_texture_bindings);
@@ -664,6 +736,10 @@ install_pbr_packed_texture_model_opengl :: (
 
         if loaded_model {
             array_add(*loaded_model.renderables, .{
+                source_object_index = primitive.source_object_index,
+                source_material_index = primitive.source_material_index,
+                source_node_index = primitive.source_node_index,
+                source_mesh_primitive_index = primitive.source_mesh_primitive_index,
                 is_transparent = primitive.is_transparent,
                 index = renderable_index,
                 local_to_model = primitive.local_to_model,
